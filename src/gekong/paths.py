@@ -54,6 +54,12 @@ def check_host(host: str) -> str:
     return host
 
 
+def check_file_path(path: str) -> None:
+    # A mirror has no way to resolve a remote symlink followed by "..".
+    if ".." in path.split("/"):
+        raise ValueError(f"use an absolute path without '..' components: {path!r}")
+
+
 def mirror_path(host: str, remote_path: str) -> Path:
     return mirror_root() / host / remote_path.lstrip("/")
 

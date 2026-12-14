@@ -44,7 +44,8 @@ def handle(event: dict):
     param = FILE_PARAM.get(tool)
     if param is None:
         return None
-    loc = paths.split_mirror_path((event.get("tool_input") or {}).get(param, ""))
+    target = (event.get("tool_input") or {}).get(param, "")
+    loc = paths.split_mirror_path(target)
     if loc is None:
         return None
     host, rpath = loc
@@ -54,6 +55,7 @@ def handle(event: dict):
     from . import mirror, ssh  # only now: these pull in subprocess and friends
 
     try:
+        paths.check_file_path(target)
         paths.check_host(host)
         tool_use_id = event.get("tool_use_id")
         if phase == "PreToolUse" and tool == "Read":
