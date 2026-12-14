@@ -30,6 +30,9 @@ Commands started by agents
 Setup
   gekong setup claude [--dry-run | --uninstall]
                               install hooks, permissions, MCP server and skill into Claude Code
+  gekong setup codex [--dry-run | --uninstall]
+                              configure direct MCP file tools and skill for Codex
+  gekong doctor codex [HOST]  check Codex setup and optionally a connected remote
 
 HOST is passed to ssh verbatim (an ~/.ssh/config alias or user@hostname) and is
 always explicit. A remote COMMAND runs in the remote login shell; several words
@@ -211,11 +214,16 @@ def cmd_kill(a) -> int:
 
 
 def cmd_setup(a) -> int:
-    from . import setup_claude
-    if a.target != "claude":
-        print("gekong setup: only `claude` is supported", file=sys.stderr)
-        return 2
-    return setup_claude.uninstall() if a.uninstall else setup_claude.install(dry_run=a.dry_run)
+    if a.target == "codex":
+        from . import setup_codex as setup
+    else:
+        from . import setup_claude as setup
+    return setup.uninstall() if a.uninstall else setup.install(dry_run=a.dry_run)
+
+
+def cmd_doctor(a) -> int:
+    from . import setup_codex
+    return setup_codex.doctor(a.host)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -248,11 +256,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.set_defaults(fn=cmd_kill)
     s = sub.add_parser("setup", help="integrate with an agent")
-    s.add_argument("target", choices=["claude"])
+    s.add_argument("target", choices=["claude", "codex"])
     g = s.add_mutually_exclusive_group()
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--uninstall", action="store_true")
     s.set_defaults(fn=cmd_setup)
+    s = sub.add_parser("doctor", help="diagnose an agent integration")
+    s.add_argument("target", choices=["codex"])
+    s.add_argument("host", nargs="?")
+    s.set_defaults(fn=cmd_doctor)
     return p
 
 
@@ -261,15 +273,15 @@ def main(argv=None) -> int:
     if not args:
         parser().print_help()
         return 0
-    if args[0] in cli_remote.COMMANDS:
-        return cli_remote.main(args)
-    a = parser().parse_args(args)
     try:
+        if args[0] in cli_remote.COMMANDS:
+            return cli_remote.main(args)
+        a = parser().parse_args(args)
         return a.fn(a)
     except ssh.GekongError as e:
         print(e, file=sys.stderr)
         return e.exit_code
-    except ValueError as e:
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
         print(f"gekong: {e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

@@ -32,6 +32,7 @@ OUT = sys.stdout.buffer
 
 KILL_GRACE = 5.0
 SCRATCH_MAX_AGE = 24 * 3600
+DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 
 
 class UserError(Exception):
@@ -55,6 +56,9 @@ def expand(path):
     p = os.path.expanduser(path)
     if not os.path.isabs(p):
         raise UserError("path must be absolute: %r" % path)
+    # normpath would fold link/.. before the kernel follows the link.
+    if ".." in p.split("/"):
+        raise UserError("use an absolute path without '..' components: %r" % path)
     return os.path.normpath(p)
 
 
@@ -121,6 +125,23 @@ def op_hello(req):
 # ---------------------------------------------------------------- files
 
 
+def read_regular(path, max_bytes, follow=True):
+    """Check the open descriptor too: a file can turn into a FIFO after stat."""
+    def opener(name, flags):
+        if not follow:
+            flags |= os.O_NOFOLLOW
+        return os.open(name, flags | os.O_NONBLOCK | os.O_NOCTTY)
+
+    with open(path, "rb", opener=opener) as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise UserError("%s is not a regular file" % path)
+        if st.st_size > max_bytes:
+            return None, st
+        data = f.read(max_bytes + 1)
+        return (None if len(data) > max_bytes else data), st
+
+
 def op_read(req):
     path = expand(req["path"])
     try:
@@ -131,11 +152,11 @@ def op_read(req):
         return reply({"ok": True, "exists": True, "kind": "dir"})
     if not stat.S_ISREG(st.st_mode):
         return reply({"ok": True, "exists": True, "kind": "special"})
-    max_bytes = req.get("max_bytes")
-    if max_bytes is not None and st.st_size > max_bytes:
-        return reply({"ok": True, "exists": True, "kind": "file", "too_large": True, "size": st.st_size})
-    with open(path, "rb") as f:
-        data = f.read()
+    max_bytes = req.get("max_bytes", DEFAULT_MAX_BYTES)
+    data, st = read_regular(path, max_bytes)
+    if data is None:
+        return reply({"ok": True, "exists": True, "kind": "file", "too_large": True,
+                      "size": max(st.st_size, max_bytes + 1)})
     sha = sha_bytes(data)
     resp = {"ok": True, "exists": True, "kind": "file", "sha": sha, "size": len(data)}
     if sha == req.get("have"):
@@ -143,11 +164,15 @@ def op_read(req):
     reply(resp, data)
 
 
-def file_state(target):
+def file_state(target, max_bytes):
     """(sha256, stat) of a file, or (None, None) if it doesn't exist."""
     try:
-        with open(target, "rb") as f:
-            return sha_bytes(f.read()), os.fstat(f.fileno())
+        # op_write already resolved ordinary symlinks. Refuse a new one
+        # introduced while waiting for the directory lock.
+        data, st = read_regular(target, max_bytes, follow=False)
+        if data is None:
+            raise UserError("%s exceeds the %d byte limit" % (target, max_bytes))
+        return sha_bytes(data), st
     except FileNotFoundError:
         return None, None
     except IsADirectoryError:
@@ -163,13 +188,18 @@ def op_write(req):
     the rename; only that instant stays uncovered, as POSIX has no conditional
     rename."""
     data = read_exact(req["data_len"])
-    target = os.path.realpath(expand(req["path"]))
+    path = expand(req["path"])
+    # A create must not follow a dangling symlink or open an existing FIFO,
+    # device or large file merely to discover that the name is taken.
+    if req.get("create_only") and os.path.lexists(path):
+        return reply({"ok": False, "kind": "conflict", "sha": None})
+    target = path if req.get("create_only") else os.path.realpath(path)
     parent = os.path.dirname(target)
     if not os.path.isdir(parent):
         if req.get("expect") is not None:
             return reply({"ok": False, "kind": "conflict", "sha": None})
         os.makedirs(parent)
-    lock = os.open(parent, os.O_RDONLY)
+    lock = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         write_locked(req, data, target, parent)
@@ -178,7 +208,9 @@ def op_write(req):
 
 
 def write_locked(req, data, target, parent):
-    current, st = file_state(target)
+    create_only = req.get("create_only")
+    max_bytes = req.get("max_bytes", DEFAULT_MAX_BYTES)
+    current, st = (None, None) if create_only else file_state(target, max_bytes)
     if current != req.get("expect"):
         return reply({"ok": False, "kind": "conflict", "sha": current})
     new = sha_bytes(data)
@@ -199,11 +231,20 @@ def write_locked(req, data, target, parent):
         os.fsync(fd)
         os.close(fd)
         fd = None
-        again, _ = file_state(target)
-        if again != current:
-            os.unlink(tmp)
-            return reply({"ok": False, "kind": "conflict", "sha": again})
-        os.rename(tmp, target)
+        if create_only:
+            # Publish the complete file only if the name is still free.
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                return reply({"ok": False, "kind": "conflict", "sha": None})
+            finally:
+                os.unlink(tmp)
+        else:
+            again, _ = file_state(target, max_bytes)
+            if again != current:
+                os.unlink(tmp)
+                return reply({"ok": False, "kind": "conflict", "sha": again})
+            os.rename(tmp, target)
     except BaseException:
         if fd is not None:
             os.close(fd)
@@ -499,6 +540,8 @@ def glob_regex(pattern):
 
 def op_glob(req):
     pattern = req["pattern"]
+    if ".." in pattern.split("/"):
+        raise UserError("use a glob without '..' components")
     root = expand(req.get("path") or "~")
     if pattern.startswith("/"):
         root, pattern = "/", pattern.lstrip("/")

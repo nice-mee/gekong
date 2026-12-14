@@ -174,7 +174,8 @@ def push(host: str, rpath: str, expect=STORED):
         expect = get_base(host, rpath)
     try:
         data = mpath.read_bytes()
-        resp, _ = ssh.call(host, {"op": "write", "path": rpath, "expect": expect}, data)
+        resp, _ = ssh.call(host, {"op": "write", "path": rpath, "expect": expect,
+                                  "max_bytes": MAX_PULL_BYTES}, data)
     except ssh.GekongError as e:
         _drop_mirror(host, rpath)
         return (f"The edit to {rpath} was NOT written to {host}: {e} "
